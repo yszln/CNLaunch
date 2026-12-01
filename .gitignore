@@ -1,0 +1,21 @@
+# Build output
+/build/
+/dist/
+*.exe
+*.dll
+*.obj
+*.o
+*.a
+*.pdb
+*.ilk
+
+# Generator input / scratch files
+/tools/pinyin.txt
+scratch_*
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
