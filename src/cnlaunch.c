@@ -25,6 +25,10 @@
 #define HOTKEY_ID   1
 #define WM_TRAY     (WM_USER + 1)
 #define WM_ICONS    (WM_USER + 2)
+#define WM_AUTOSCAN (WM_USER + 3)   /* posted by the watcher thread: apps may have changed */
+#define TIMER_RESCAN 1
+#define RESCAN_DELAY 3000           /* ms of quiet before an automatic rescan */
+#define FOLLOWUP_DELAY 8000         /* ms until the one follow-up rescan */
 #define ID_EDIT     101
 #define ID_LIST     102
 #define ID_EXIT     201
@@ -60,6 +64,7 @@ typedef struct {
     wchar_t *alias;     /* extra search keywords, lower-case (may be NULL) */
     wchar_t *aliasIni;
     wchar_t *aliasFull;
+    wchar_t *iconPath;  /* load the icon from here instead of `path` (may be NULL) */
     int      uses;      /* launch count (learned) */
     HICON    icon;
     int      iconTried;
@@ -74,6 +79,7 @@ static HFONT   g_font;
 static HBRUSH  g_bgBrush, g_selBrush;
 static WNDPROC g_oldEditProc;
 static NOTIFYICONDATAW g_nid;
+static int     g_followUp;      /* 1 while the follow-up rescan is pending */
 
 /* ---------- pinyin ---------- */
 
@@ -158,6 +164,81 @@ static const struct { const wchar_t *name; const wchar_t *exe; } g_builtin[] = {
     { L"控制面板", L"control.exe" },
 };
 
+/* System entries that have no Start Menu shortcut: Windows Settings (and its pages),
+   admin consoles and control panel applets. `target` is either an "ms-settings:" URI
+   or a file found on PATH / in System32. Indexed before the Start Menu so the real
+   Windows Settings wins over same-named shortcuts of third-party apps. */
+#define SETTINGS_ICON L"shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
+static const struct { const wchar_t *name; const wchar_t *target; const wchar_t *alias; } g_system[] = {
+    /* Windows Settings */
+    { L"设置",             L"ms-settings:",                 L"系统设置 settings windows setting xtsz" },
+    { L"WLAN 设置",        L"ms-settings:network-wifi",     L"wifi wi-fi wlan 无线网络 无线 无线网" },
+    { L"网络和 Internet",  L"ms-settings:network",          L"network internet 网络 上网" },
+    { L"飞行模式",         L"ms-settings:network-airplanemode", L"airplane 飞行 flight" },
+    { L"VPN 设置",         L"ms-settings:network-vpn",      L"vpn" },
+    { L"代理服务器设置",   L"ms-settings:network-proxy",    L"proxy 代理" },
+    { L"蓝牙和设备",       L"ms-settings:bluetooth",        L"bluetooth 蓝牙 lanya devices 设备" },
+    { L"打印机和扫描仪",   L"ms-settings:printers",         L"printer scanner 打印机 扫描仪 打印" },
+    { L"鼠标设置",         L"ms-settings:mousetouchpad",    L"mouse touchpad 鼠标 触摸板" },
+    { L"显示设置",         L"ms-settings:display",          L"display screen 屏幕 分辨率 亮度 显示器 缩放" },
+    { L"声音设置",         L"ms-settings:sound",            L"sound audio volume 音量 声音 扬声器 麦克风" },
+    { L"电源和电池设置",   L"ms-settings:powersleep",       L"power battery sleep 电源 睡眠 电池 节能" },
+    { L"存储设置",         L"ms-settings:storagesense",     L"storage disk 存储 磁盘空间 存储感知" },
+    { L"个性化设置",       L"ms-settings:personalization",  L"personalization 个性化 壁纸 主题 背景 锁屏 颜色" },
+    { L"应用和功能",       L"ms-settings:appsfeatures",     L"apps features 应用 卸载 uninstall 程序" },
+    { L"默认应用",         L"ms-settings:defaultapps",      L"default apps 默认程序 默认浏览器" },
+    { L"开机启动应用",     L"ms-settings:startupapps",      L"startup 启动项 开机自启 自启动" },
+    { L"账户设置",         L"ms-settings:yourinfo",         L"account 账号 用户 登录" },
+    { L"时间和语言",       L"ms-settings:dateandtime",      L"time date language 日期 时间 时区" },
+    { L"语言和区域",       L"ms-settings:regionlanguage",   L"language region 语言 区域 输入法 键盘" },
+    { L"隐私设置",         L"ms-settings:privacy",          L"privacy 隐私 权限" },
+    { L"Windows 更新",     L"ms-settings:windowsupdate",    L"windows update 更新 升级 检查更新" },
+    { L"关于本机",         L"ms-settings:about",            L"about 系统信息 版本 电脑名称 设备规格 配置" },
+    /* admin consoles and tools */
+    { L"设备管理器",       L"devmgmt.msc",   L"device manager devmgmt 驱动 硬件" },
+    { L"服务",             L"services.msc",  L"services 服务管理 windows服务" },
+    { L"磁盘管理",         L"diskmgmt.msc",  L"disk management 分区 磁盘 diskmgmt" },
+    { L"事件查看器",       L"eventvwr.msc",  L"event viewer 日志 eventvwr" },
+    { L"计算机管理",       L"compmgmt.msc",  L"computer management compmgmt" },
+    { L"任务计划程序",     L"taskschd.msc",  L"task scheduler 计划任务 定时任务 taskschd" },
+    { L"本地组策略编辑器", L"gpedit.msc",    L"group policy 组策略 gpedit" },
+    { L"本地用户和组",     L"lusrmgr.msc",   L"local users groups 用户 用户组 lusrmgr" },
+    { L"性能监视器",       L"perfmon.msc",   L"performance monitor 性能 perfmon" },
+    { L"资源监视器",       L"resmon.exe",    L"resource monitor 资源 resmon" },
+    { L"系统配置",         L"msconfig.exe",  L"system configuration msconfig 启动 引导" },
+    { L"系统信息",         L"msinfo32.exe",  L"system information msinfo msinfo32" },
+    { L"DirectX 诊断工具", L"dxdiag.exe",    L"dxdiag directx 显卡 诊断" },
+    { L"磁盘清理",         L"cleanmgr.exe",  L"disk cleanup cleanmgr 清理 垃圾" },
+    { L"关于 Windows",     L"winver.exe",    L"winver about windows 版本号 系统版本" },
+    { L"字符映射表",       L"charmap.exe",   L"character map charmap 特殊符号" },
+    { L"屏幕键盘",         L"osk.exe",       L"on-screen keyboard osk 软键盘 虚拟键盘" },
+    { L"放大镜",           L"magnify.exe",   L"magnifier magnify 放大" },
+    { L"文件资源管理器",   L"explorer.exe",  L"explorer file explorer 资源管理器 文件管理器 我的电脑 此电脑" },
+    /* control panel applets */
+    { L"程序和功能",       L"appwiz.cpl",    L"programs features appwiz 卸载程序 uninstall 卸载" },
+    { L"网络连接",         L"ncpa.cpl",      L"network connections ncpa 网卡 适配器 网络适配器" },
+    { L"系统属性",         L"sysdm.cpl",     L"system properties sysdm 环境变量 environment variables 高级系统设置" },
+    { L"电源选项",         L"powercfg.cpl",  L"power options powercfg 电源计划 电源" },
+    { L"Internet 选项",    L"inetcpl.cpl",   L"internet options inetcpl ie浏览器设置" },
+    { L"Windows 防火墙",   L"firewall.cpl",  L"firewall 防火墙 windows defender firewall" },
+};
+
+static void add_item_ex(const wchar_t *file, const wchar_t *full, int stripExt,
+                        const wchar_t *alias, const wchar_t *iconSrc);
+
+static void add_system_items(void)
+{
+    for (size_t i = 0; i < sizeof(g_system) / sizeof(g_system[0]); i++) {
+        wchar_t full[MAX_PATH];
+        int isUri = _wcsnicmp(g_system[i].target, L"ms-settings:", 12) == 0;
+        if (isUri) {
+            add_item_ex(g_system[i].name, g_system[i].target, 0, g_system[i].alias, SETTINGS_ICON);
+        } else if (SearchPathW(NULL, g_system[i].target, NULL, MAX_PATH, full, NULL)) {
+            add_item_ex(g_system[i].name, full, 0, g_system[i].alias, NULL);
+        }
+    }
+}
+
 static int is_junk(const wchar_t *n)
 {
     wchar_t l[MAX_PATH];
@@ -166,7 +247,10 @@ static int is_junk(const wchar_t *n)
     return wcsstr(l, L"uninstall") || wcsstr(l, L"卸载") || wcsstr(l, L"readme");
 }
 
-static void add_item(const wchar_t *file, const wchar_t *full, int stripExt)
+/* `alias` (lower-case keywords) overrides the g_alias lookup when not NULL.
+   `iconSrc` is what the icon is loaded from when `full` has none of its own (may be NULL). */
+static void add_item_ex(const wchar_t *file, const wchar_t *full, int stripExt,
+                        const wchar_t *alias, const wchar_t *iconSrc)
 {
     wchar_t name[MAX_PATH];
     wchar_t *dot;
@@ -186,14 +270,22 @@ static void add_item(const wchar_t *file, const wchar_t *full, int stripExt)
     it->lname = _wcsdup(name); _wcslwr(it->lname);
     make_keys(name, &it->initials, &it->full);
     it->path = _wcsdup(full);
-    for (size_t i = 0; i < sizeof(g_alias) / sizeof(g_alias[0]); i++) {
-        if (wcsstr(it->lname, g_alias[i].match)) {
-            it->alias = _wcsdup(g_alias[i].aliases);
-            _wcslwr(it->alias);
-            make_keys(it->alias, &it->aliasIni, &it->aliasFull);
-            break;
+    if (iconSrc) it->iconPath = _wcsdup(iconSrc);
+    if (!alias) {
+        for (size_t i = 0; i < sizeof(g_alias) / sizeof(g_alias[0]); i++) {
+            if (wcsstr(it->lname, g_alias[i].match)) { alias = g_alias[i].aliases; break; }
         }
     }
+    if (alias) {
+        it->alias = _wcsdup(alias);
+        _wcslwr(it->alias);
+        make_keys(it->alias, &it->aliasIni, &it->aliasFull);
+    }
+}
+
+static void add_item(const wchar_t *file, const wchar_t *full, int stripExt)
+{
+    add_item_ex(file, full, stripExt, NULL, NULL);
 }
 
 static void scan_dir(const wchar_t *dir, int depth)
@@ -225,6 +317,7 @@ static void free_items(void)
         free(g_items[i].name); free(g_items[i].lname);
         free(g_items[i].initials); free(g_items[i].full); free(g_items[i].path);
         free(g_items[i].alias); free(g_items[i].aliasIni); free(g_items[i].aliasFull);
+        free(g_items[i].iconPath);
         if (g_items[i].icon) DestroyIcon(g_items[i].icon);
     }
     free(g_items); g_items = NULL; g_count = g_cap = 0;
@@ -315,12 +408,13 @@ static void load_icon(Item *it)
     SHFILEINFOW fi;
     LPITEMIDLIST pidl = NULL;
     HICON ic = NULL;
-    if (SUCCEEDED(SHParseDisplayName(it->path, NULL, &pidl, 0, NULL))) {
+    const wchar_t *src = it->iconPath ? it->iconPath : it->path;
+    if (SUCCEEDED(SHParseDisplayName(src, NULL, &pidl, 0, NULL))) {
         if (SHGetFileInfoW((LPCWSTR)pidl, 0, &fi, sizeof(fi), SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON))
             ic = fi.hIcon;
         CoTaskMemFree(pidl);
     }
-    if (!ic && SHGetFileInfoW(it->path, 0, &fi, sizeof(fi), SHGFI_ICON | SHGFI_LARGEICON))
+    if (!ic && SHGetFileInfoW(src, 0, &fi, sizeof(fi), SHGFI_ICON | SHGFI_LARGEICON))
         ic = fi.hIcon;
     it->icon = ic;
     MemoryBarrier();
@@ -373,6 +467,7 @@ static void build_index(void)
     wchar_t dir[MAX_PATH];
     stop_icons();
     free_items();
+    add_system_items();
     for (int i = 0; i < 4; i++)
         if (SUCCEEDED(SHGetFolderPathW(NULL, folders[i], NULL, 0, dir)))
             scan_dir(dir, 0);
@@ -384,6 +479,85 @@ static void build_index(void)
     }
     load_usage();
     start_icons();
+}
+
+/* ---------- automatic rescan on install / uninstall ---------- */
+
+/* A background thread waits for Start menu / desktop shortcut changes and for
+   changes to the Uninstall and Store package registry keys, then notifies the
+   main window. The main window debounces the notifications (see WM_AUTOSCAN). */
+static HANDLE g_watchStop;
+static HANDLE g_watchThread;
+static volatile LONG g_watchPending;
+
+static DWORD WINAPI watch_worker(LPVOID unused)
+{
+    static const int folders[] = { CSIDL_PROGRAMS, CSIDL_COMMON_PROGRAMS,
+                                   CSIDL_DESKTOPDIRECTORY, CSIDL_COMMON_DESKTOPDIRECTORY };
+    static const struct { HKEY root; const wchar_t *sub; } regs[] = {
+        { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall" },
+        { HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall" },
+        { HKEY_CURRENT_USER,  L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall" },
+        { HKEY_CURRENT_USER,  L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages" },
+    };
+    enum { ND = 4, NR = 4 };
+    HANDLE h[1 + ND + NR];
+    HKEY keys[NR] = {0};
+    int n = 0, regStart;
+    wchar_t dir[MAX_PATH];
+    (void)unused;
+
+    h[n++] = g_watchStop;
+    for (int i = 0; i < ND; i++) {
+        HANDLE c;
+        if (FAILED(SHGetFolderPathW(NULL, folders[i], NULL, 0, dir))) continue;
+        c = FindFirstChangeNotificationW(dir, TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME);
+        if (c != INVALID_HANDLE_VALUE) h[n++] = c;
+    }
+    regStart = n;
+    for (int i = 0; i < NR; i++) {
+        HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!ev) continue;
+        if (RegOpenKeyExW(regs[i].root, regs[i].sub, 0, KEY_NOTIFY, &keys[n - regStart]) == ERROR_SUCCESS &&
+            RegNotifyChangeKeyValue(keys[n - regStart], TRUE, REG_NOTIFY_CHANGE_NAME, ev, TRUE) == ERROR_SUCCESS) {
+            h[n++] = ev;
+        } else {
+            if (keys[n - regStart]) { RegCloseKey(keys[n - regStart]); keys[n - regStart] = NULL; }
+            CloseHandle(ev);
+        }
+    }
+
+    for (;;) {
+        DWORD r = WaitForMultipleObjects(n, h, FALSE, INFINITE);
+        int i = (int)(r - WAIT_OBJECT_0);
+        if (r == WAIT_FAILED || i <= 0 || i >= n) break;        /* stop event or error */
+        if (i < regStart) FindNextChangeNotification(h[i]);
+        else RegNotifyChangeKeyValue(keys[i - regStart], TRUE, REG_NOTIFY_CHANGE_NAME, h[i], TRUE);
+        g_watchPending = 1;             /* seen by wWinMain if the window does not exist yet */
+        MemoryBarrier();
+        if (g_main) PostMessageW(g_main, WM_AUTOSCAN, 0, 0);
+    }
+
+    for (int i = 1; i < regStart; i++) FindCloseChangeNotification(h[i]);
+    for (int i = regStart; i < n; i++) { RegCloseKey(keys[i - regStart]); CloseHandle(h[i]); }
+    return 0;
+}
+
+static void start_watch(void)
+{
+    g_watchStop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (g_watchStop) g_watchThread = CreateThread(NULL, 0, watch_worker, NULL, 0, NULL);
+}
+
+static void stop_watch(void)
+{
+    if (g_watchThread) {
+        SetEvent(g_watchStop);
+        WaitForSingleObject(g_watchThread, INFINITE);
+        CloseHandle(g_watchThread);
+        g_watchThread = NULL;
+    }
+    if (g_watchStop) { CloseHandle(g_watchStop); g_watchStop = NULL; }
 }
 
 /* ---------- search ---------- */
@@ -477,7 +651,7 @@ static void launch_selected(int admin)
     {
         const wchar_t *path = g_items[g_hits[sel]].path;
         /* UWP/Store apps (shell:AppsFolder) cannot be elevated this way */
-        int uwp = _wcsnicmp(path, L"shell:", 6) == 0;
+        int uwp = _wcsnicmp(path, L"shell:", 6) == 0 || _wcsnicmp(path, L"ms-settings:", 12) == 0;
         ShellExecuteW(NULL, (admin && !uwp) ? L"runas" : L"open", path, NULL, NULL, SW_SHOWNORMAL);
     }
     hide_window();
@@ -837,6 +1011,22 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_ICONS:
         InvalidateRect(g_list, NULL, FALSE);
         return 0;
+    case WM_AUTOSCAN:
+        g_followUp = 0;
+        SetTimer(h, TIMER_RESCAN, RESCAN_DELAY, NULL);   /* restart the quiet period */
+        return 0;
+    case WM_TIMER:
+        if (w == TIMER_RESCAN) {
+            /* never swap the index under an open result list; try again shortly */
+            if (IsWindowVisible(h)) { SetTimer(h, TIMER_RESCAN, 1000, NULL); return 0; }
+            KillTimer(h, TIMER_RESCAN);
+            build_index();
+            /* shell:AppsFolder lags behind shortcut deletions, so scan once more */
+            if (!g_followUp) { g_followUp = 1; SetTimer(h, TIMER_RESCAN, FOLLOWUP_DELAY, NULL); }
+            else g_followUp = 0;
+            return 0;
+        }
+        break;
     case WM_TRAY:
         if (l == WM_RBUTTONUP || l == WM_LBUTTONUP) {
             POINT pt; HMENU menu = CreatePopupMenu();
@@ -872,6 +1062,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
     {   INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_HOTKEY_CLASS };
         InitCommonControlsEx(&icc); }
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    start_watch();      /* before the first scan, so changes made during it are not missed */
     build_index();
 
     wc.lpfnWndProc = WndProc;
@@ -904,12 +1095,15 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
     if (!g_nid.hIcon) g_nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
     wcscpy(g_nid.szTip, L"CNLaunch v" APP_VERSION_W);
     Shell_NotifyIconW(NIM_ADD, &g_nid);
+    MemoryBarrier();
+    if (g_watchPending) PostMessageW(g_main, WM_AUTOSCAN, 0, 0);   /* change arrived before the window existed */
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (g_settings && IsDialogMessageW(g_settings, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    stop_watch();
     stop_icons();
     free_items();
     CloseHandle(mutex);
