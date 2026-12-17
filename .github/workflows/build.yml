@@ -3,7 +3,7 @@ name: build
 on:
   push:
     branches: [main, master]
-    tags: ['v*']
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Read version
+      - name: Read version and check the tag
         id: ver
         shell: pwsh
         run: |
@@ -26,13 +26,8 @@ jobs:
           if ($env:GITHUB_REF -like 'refs/tags/v*') {
             $tag = $env:GITHUB_REF_NAME.TrimStart('v')
             if ($tag -ne $v) { throw "Tag v$tag does not match APP_VERSION $v in src/version.h" }
-            $pkg = $v
-          } else {
-            $pkg = "$v-dev"
           }
-          "version=$v"  >> $env:GITHUB_OUTPUT
-          "package=$pkg" >> $env:GITHUB_OUTPUT
-          Write-Host "version=$v package=$pkg"
+          "version=$v" >> $env:GITHUB_OUTPUT
 
       - uses: msys2/setup-msys2@v2
         with:
@@ -42,42 +37,23 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             make
 
-      - name: Build exe
+      - name: Build CNLaunch.exe
         shell: msys2 {0}
         run: |
-          mkdir -p build
-          windres -O coff src/app.rc -o build/app.o
-          gcc -O2 -s -Wall -static -municode -mwindows \
-              -finput-charset=UTF-8 -fexec-charset=UTF-8 \
-              src/main.c src/cnlaunch.c build/app.o -o build/cnlaunch.exe \
-              -lshell32 -lole32 -luser32 -lgdi32 -lshlwapi -luuid -lcomctl32 -ladvapi32
+          make clean
+          make
 
-      - name: Install Inno Setup
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
-            choco install innosetup -y --no-progress
-          }
-
-      - name: Build installer
-        shell: pwsh
-        run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.ver.outputs.package }}" installer\cnlaunch.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Collect artifacts
+      - name: Collect the portable exe
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item build/cnlaunch.exe "out/CNLaunch-${{ steps.ver.outputs.package }}-portable.exe"
-          $setup = "dist/CNLaunch-Setup-${{ steps.ver.outputs.package }}.exe"
-          if (-not (Test-Path $setup)) { throw "Installer not found: $setup" }
-          Copy-Item $setup out/
+          $name = "CNLaunch-${{ steps.ver.outputs.version }}-portable.exe"
+          Copy-Item build/cnlaunch.exe "out/$name"
           Get-ChildItem out | Format-Table Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
-          name: cnlaunch-${{ steps.ver.outputs.package }}
+          name: CNLaunch-${{ steps.ver.outputs.version }}
           path: out/*.exe
           if-no-files-found: error
 
