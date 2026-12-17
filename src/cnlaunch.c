@@ -21,6 +21,7 @@
 #include <shlwapi.h>
 #include <commctrl.h>
 #include "version.h"
+#include "cnlaunch.h"
 
 #define HOTKEY_ID   1
 #define WM_TRAY     (WM_USER + 1)
@@ -79,6 +80,8 @@ static HFONT   g_font;
 static HBRUSH  g_bgBrush, g_selBrush;
 static WNDPROC g_oldEditProc;
 static NOTIFYICONDATAW g_nid;
+static BOOL g_embedded;
+static UINT g_msgOpen, g_msgSettings, g_msgRescan;
 static int     g_followUp;      /* 1 while the follow-up rescan is pending */
 
 /* ---------- pinyin ---------- */
@@ -1042,6 +1045,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
             DestroyMenu(menu);
         }
         return 0;
+    default:
+        if (m == g_msgOpen) { show_window(); return 0; }
+        if (m == g_msgSettings) { open_settings(); return 0; }
+        if (m == g_msgRescan) { build_index(); return 0; }
+        break;
     case WM_DESTROY:
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         UnregisterHotKey(h, HOTKEY_ID);
@@ -1051,14 +1059,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcW(h, m, w, l);
 }
 
-int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
+int CNLaunch_Run(HINSTANCE hi, BOOL embedded)
 {
     WNDCLASSW wc = {0};
     MSG msg;
     HANDLE mutex = CreateMutexW(NULL, TRUE, L"CNLaunch_SingleInstance");
-    (void)hp; (void)cmd; (void)show;
+    g_embedded = embedded;
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
+    g_msgOpen = RegisterWindowMessageW(CNLAUNCH_MSG_OPEN);
+    g_msgSettings = RegisterWindowMessageW(CNLAUNCH_MSG_SETTINGS);
+    g_msgRescan = RegisterWindowMessageW(CNLAUNCH_MSG_RESCAN);
     {   INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_HOTKEY_CLASS };
         InitCommonControlsEx(&icc); }
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -1079,7 +1090,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
                              WS_POPUP | WS_CLIPCHILDREN, 0, 0, WIN_W, PAD + EDIT_H + PAD, NULL, NULL, hi, NULL);
 
     load_config();
-    if (autostart_enabled()) set_autostart(1);     /* refresh path in case the exe was moved */
+    if (!g_embedded && autostart_enabled()) set_autostart(1);     /* refresh path in case the exe was moved */
     register_all();
     if (!g_launchOk) {
         MessageBoxW(NULL, L"无法注册呼出热键(可能被其他程序占用)。\n请在托盘图标右键菜单的「快捷键管理」中更换。",
@@ -1094,7 +1105,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
                                     GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     if (!g_nid.hIcon) g_nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
     wcscpy(g_nid.szTip, L"CNLaunch v" APP_VERSION_W);
-    Shell_NotifyIconW(NIM_ADD, &g_nid);
+    if (!g_embedded) Shell_NotifyIconW(NIM_ADD, &g_nid);
     MemoryBarrier();
     if (g_watchPending) PostMessageW(g_main, WM_AUTOSCAN, 0, 0);   /* change arrived before the window existed */
 

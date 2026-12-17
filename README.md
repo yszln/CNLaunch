@@ -72,7 +72,7 @@ make
 mkdir build
 windres -O coff src/app.rc -o build/app.o
 gcc -O2 -Wall -municode -mwindows -finput-charset=UTF-8 -fexec-charset=UTF-8 \
-    src/cnlaunch.c build/app.o -o build/cnlaunch.exe \
+    src/main.c src/cnlaunch.c build/app.o -o build/cnlaunch.exe \
     -lshell32 -lole32 -luser32 -lgdi32 -lshlwapi -luuid -lcomctl32 -ladvapi32
 ```
 
